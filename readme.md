@@ -20,6 +20,8 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 - Detects all connected LMS players automatically
 - Creates a set of Domoticz devices for each player:
   Control, Volume, Track, Actions, Shuffle, Repeat, Playlists and Favorites
+- You can rename the devices and change their description in Domoticz: the plugin remembers which device belongs to which player (since 2.4.0)
+- When LMS is offline, or a player is unplugged, its devices are shown as timed out (red) until it is back
 
 ### 📊 **Player Information**
 - Playback status
@@ -28,7 +30,7 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 - Notification when an LMS update is available
 
 ### 🎶 **Playlists and Favorites**
-- Start one of the player's playlists from a selector
+- Start one of the saved LMS playlists from a selector
 - Start one of the (global) LMS favorites from a selector
 
 ### 🧠 **JSON-RPC Communication**
@@ -45,6 +47,12 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 - Faster player status parsing
 - Reduced API requests → more efficient CPU usage
 - Improved error handling + debug logging
+
+---
+
+## ⬆️ Upgrading to 2.4.0
+
+On its first start, 2.4.0 links the existing devices to their players by their current name and description, and remembers that link from then on. So rename devices only **after** this update: a device that was renamed before (for example "Living Volume" renamed to "Living sound") is not recognised, and the plugin creates a new device for it. You can then delete the old one.
 
 ---
 
@@ -76,4 +84,13 @@ cd /home/<user>/domoticz/plugins
 git clone https://github.com/MadPatrick/domoticz_lyrion.git lyrion
 sudo systemctl restart domoticz
 
+```
+
+## 🧪 Tests
+
+The tests use a fake Domoticz module and a fake LMS, so they run without either:
+
+```bash
+python3 -m pip install pytest
+python3 -m pytest -q tests
 ```

@@ -1,8 +1,8 @@
 """
-<plugin key="LyrionMusicServer" name="Lyrion Music Server" author="MadPatrick" version="2.3.1" wikilink="https://lyrion.org" externallink="https://github.com/MadPatrick/domoticz_lyrion">
+<plugin key="LyrionMusicServer" name="Lyrion Music Server" author="MadPatrick" version="2.4.0" wikilink="https://lyrion.org" externallink="https://github.com/MadPatrick/domoticz_lyrion">
     <description>
         <h2>Lyrion Music Server</h2>
-        <p><strong>Version:</strong> 2.3.1</p>
+        <p><strong>Version:</strong> 2.4.0</p>
         <p>Automatically detects Lyrion Music Server players and creates a complete set of Domoticz controls for each player.</p>
         <h3>Features</h3>
         <ul>
@@ -101,6 +101,36 @@ WORKER_JOIN_TIMEOUT = 12
 DISPLAY_SUBJECT = "Lyrion"       # line1 of the display text
 DISPLAY_DURATION = 60            # seconds
 
+# Key in Domoticz.Configuration() that stores which Unit belongs to which
+# player (MAC) and what it is. Device names and descriptions can be edited
+# in the Domoticz UI, so they are only used once, to migrate devices made by
+# versions before 2.4.0.
+UNIT_MAP_KEY = "unit_map"
+
+# Device kinds per player: (kind, name suffix, TypeName, Switchtype, Options)
+DEVICE_KINDS = (
+    ("main", "Control", "Selector Switch", 18,
+     {"LevelNames": "Off|Pause|Play|Stop", "LevelActions": "|||", "SelectorStyle": "0"}),
+    ("volume", "Volume", "Dimmer", None, None),
+    ("track", "Track", "Text", None, None),
+    ("actions", "Actions", "Selector Switch", 18,
+     {"LevelNames": "None|SendText|Sync to this|Unsync", "LevelActions": "|||", "SelectorStyle": "0"}),
+    ("shuffle", "Shuffle", "Selector Switch", 18,
+     {"LevelNames": "Off|Songs|Albums", "LevelActions": "||", "SelectorStyle": "0"}),
+    ("repeat", "Repeat", "Selector Switch", 18,
+     {"LevelNames": "Off|Playlist|Track", "LevelActions": "||", "SelectorStyle": "0"}),
+    ("playlists", "Playlists", "Selector Switch", 18,
+     {"LevelNames": "Select|Loading...", "LevelActions": "", "SelectorStyle": "1"}),
+    ("favorites", "Favorites", "Selector Switch", 18,
+     {"LevelNames": "Select|Loading...", "LevelActions": "", "SelectorStyle": "1"}),
+)
+KIND_NAMES = tuple(kind for kind, *_ in DEVICE_KINDS)
+TEXT_DEVICE_TYPE = (243, 19)  # (Type, SubType) of a Domoticz Text device
+
+# Shuffle/Repeat selector level -> LMS mode, and LMS mode -> name for the log
+SHUFFLE_MODES = ({0: 0, 10: 1, 20: 2}, {0: "Off", 1: "Songs", 2: "Albums"})
+REPEAT_MODES = ({0: 0, 10: 2, 20: 1}, {0: "Off", 1: "Track", 2: "Playlist"})
+
 
 class LMSPlugin:
     def __init__(self):
@@ -143,20 +173,20 @@ class LMSPlugin:
         self.offline_grace = 15
         self.last_update_version = ""
 
-        # cache per speler
-        self.playlist_cache = {}
+        # Saved playlists are global on LMS (not per player), like favorites
+        self.playlist_cache = {"ts": 0, "data": []}
 
         # Favorites are global on LMS, so cache globally (not per player)
         self.favorites_cache = {"ts": 0, "data": []}
 
         self.listPollInterval = DEFAULT_LIST_REFRESH_MIN * 60
 
-        # Flag of er een actieve speler is (play/pause)
+        # True when at least one player is playing or paused
         self.any_active = False
 
-        # Unit -> device "kind" mapping (e.g. "volume", "shuffle", ...),
-        # rebuilt every poll from find_player_devices(). Used by onCommand.
-        self.unit_kind = {}
+        # Unit -> (mac, kind), stored in Domoticz.Configuration() (see
+        # UNIT_MAP_KEY). Used to find a player's devices and to route commands.
+        self.unit_map = {}
 
         # updateEverything's fetch cycle (serverstatus + per-player status/lists)
         # runs on a background thread so a slow/unreachable server never blocks
@@ -195,8 +225,7 @@ class LMSPlugin:
         Domoticz.Log(msg)
 
     def debug_log(self, msg):
-        if self.debug:
-            Domoticz.Debug(str(msg))
+        Domoticz.Debug(str(msg))
 
     def error(self, msg):
         Domoticz.Error(msg)
@@ -204,9 +233,8 @@ class LMSPlugin:
     def player_name(self, mac):
         return self.player_names.get(mac, mac or "Unknown")
 
-    def log_player(self, dev, action):
-        name = self.player_name(dev.Description) if dev else "Unknown"
-        self.log(f"{name} | {action}")
+    def log_player(self, mac, action):
+        self.log(f"{self.player_name(mac)} | {action}")
 
     @staticmethod
     def level_label(name):
@@ -214,29 +242,77 @@ class LMSPlugin:
         shift every following level."""
         return str(name).replace("|", "/")
 
+    # ------------------------------------------------------------------
+    # Unit -> (player, kind) mapping
+    # ------------------------------------------------------------------
     @staticmethod
-    def is_main_device_name(name: str) -> bool:
-        return not any(x in name for x in ("Volume", "Track", "Actions", "Shuffle", "Repeat", "Playlists", "Favorites"))
+    def kind_from_name(name):
+        """Device kind from the name suffix that this plugin gives its
+        devices; anything else was the main (Control) device. Only used to
+        migrate devices made by versions before 2.4.0."""
+        for kind, suffix, *_ in DEVICE_KINDS[1:]:
+            if str(name).endswith(suffix):
+                return kind
+        return "main"
 
-    def kind_from_name_fallback(self, name: str):
-        """Best-effort device 'kind' guess from Device.Name. Only used as a
-        fallback when self.unit_kind has no entry for the Unit yet (e.g. a
-        command arrives before the first poll has populated the map)."""
-        if "Favorites" in name:
-            return "favorites"
-        if "Playlists" in name:
-            return "playlists"
-        if "Actions" in name:
-            return "actions"
-        if "Shuffle" in name:
-            return "shuffle"
-        if "Repeat" in name:
-            return "repeat"
-        if "Volume" in name:
-            return "volume"
-        if self.is_main_device_name(name):
-            return "main"
-        return None
+    def _load_unit_map(self):
+        try:
+            raw = Domoticz.Configuration().get(UNIT_MAP_KEY, {})
+        except Exception as e:
+            self.error(f"Unable to read the device mapping: {e}")
+            raw = {}
+        self.unit_map = {}
+        if not isinstance(raw, dict):
+            return
+        for unit, value in raw.items():
+            try:
+                mac, kind = value[0], value[1]
+                unit = int(unit)
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if kind in KIND_NAMES and mac:
+                self.unit_map[unit] = (mac, kind)
+
+    def _save_unit_map(self):
+        try:
+            config = dict(Domoticz.Configuration())
+            config[UNIT_MAP_KEY] = {str(u): [mac, kind] for u, (mac, kind) in self.unit_map.items()}
+            Domoticz.Configuration(config)
+        except Exception as e:
+            self.error(f"Unable to save the device mapping: {e}")
+
+    def _sync_unit_map(self):
+        """Drop units that no longer exist, and map devices that are not in
+        the mapping yet (devices made before 2.4.0) once, by the MAC in their
+        description and their name suffix. After that a rename or an edited
+        description no longer matters."""
+        changed = False
+        for unit in [u for u in self.unit_map if u not in Devices]:
+            del self.unit_map[unit]
+            changed = True
+
+        taken = set(self.unit_map.values())
+        migrated = 0
+        for unit in sorted(Devices.keys()):
+            if unit in self.unit_map:
+                continue
+            dev = Devices[unit]
+            mac = (dev.Description or "").strip()
+            if not mac:
+                continue
+            entry = (mac, self.kind_from_name(dev.Name))
+            if entry in taken:
+                self.log(f"Device '{dev.Name}' (Unit {unit}) looks like a duplicate and is not used.")
+                continue
+            self.unit_map[unit] = entry
+            taken.add(entry)
+            migrated += 1
+            changed = True
+
+        if migrated:
+            self.log(f"Device mapping created for {migrated} existing device(s).")
+        if changed:
+            self._save_unit_map()
 
     def _load_device_icon(self):
         # The zip file on disk keeps its historical short name, but the
@@ -279,6 +355,8 @@ class LMSPlugin:
         if not self.imageID:
             return
         for device in Devices.values():
+            if (getattr(device, "Type", None), getattr(device, "SubType", None)) == TEXT_DEVICE_TYPE:
+                continue  # Text devices show no custom icon
             if device.Image != self.imageID:
                 device.Update(nValue=device.nValue, sValue=device.sValue, Image=self.imageID)
 
@@ -290,6 +368,9 @@ class LMSPlugin:
 
         self._load_device_icon()
         self._apply_device_icon()
+
+        self._load_unit_map()
+        self._sync_unit_map()
 
         # Poll interval (ActivePollingInterval)
         try:
@@ -310,7 +391,7 @@ class LMSPlugin:
                 self.log(f"InactivePollingInterval invalid, fallback to {DEFAULT_INACTIVE_POLL}s")
                 self.offlinePollInterval = DEFAULT_INACTIVE_POLL
 
-        # List poll interval (ListRefreshInterval) waarde is in minuten, intern omzetten naar seconden
+        # List poll interval (ListRefreshInterval): minutes in the settings, seconds internally
         try:
             self.listPollInterval = int(self._read_migrated_parameter("ListRefreshInterval", "Mode6", str(DEFAULT_LIST_REFRESH_MIN))) * 60
         except (TypeError, ValueError):
@@ -372,6 +453,10 @@ class LMSPlugin:
                 pass
         self.log("Plugin stopped.")
 
+    def onDeviceRemoved(self, Unit):
+        if self.unit_map.pop(Unit, None) is not None:
+            self._save_unit_map()
+
     def onHeartbeat(self):
         # Process any fetch cycle(s) the background worker finished since the
         # last tick - main/callback thread, safe here to touch Devices[...].
@@ -431,7 +516,7 @@ class LMSPlugin:
         none of which touch Devices) and hands raw results back through
         self._result_queue. Devices[...] creation/updates happen in
         _processEverything(), on the main thread, afterwards."""
-        bundle = {"status": {}, "playlists": {}}
+        bundle = {"status": {}}
         try:
             server = self.get_serverstatus()
             bundle["server"] = server
@@ -448,15 +533,12 @@ class LMSPlugin:
                 # Keep None (query failed) distinct from an empty status, so
                 # a transient failure does not turn the player "Off".
                 bundle["status"][mac] = self.get_status(mac)
-                # Fetched unconditionally here (cheap once cached - see
-                # get_cached_playlists) since the worker thread can't check
-                # whether a player's Playlists selector device exists yet;
-                # _processEverything() still only uses/shows it when relevant.
-                bundle["playlists"][mac] = self.get_cached_playlists(mac)
 
             if self._stopping.is_set():
                 return
-            bundle["favorites"] = self.get_cached_favorites()
+            if players:
+                bundle["playlists"] = self.get_cached_playlists()
+                bundle["favorites"] = self.get_cached_favorites()
         except Exception as e:
             self.error(f"Polling cycle failed: {e}")
         finally:
@@ -522,15 +604,18 @@ class LMSPlugin:
         return self.lms_query_raw("", ["serverstatus", 0, 999])
 
     def get_status(self, playerid):
-        return self.lms_query_raw(playerid, ["status", "-", 1, "tags:adclmntyK"])
+        # Only the artist tag is used; title, current_title and remoteMeta
+        # are always part of the answer.
+        return self.lms_query_raw(playerid, ["status", "-", 1, "tags:a"])
 
     def send_playercmd(self, playerid, cmd_array):
-        for attempt in range(2):
-            result = self.lms_query_raw(playerid, cmd_array)
-            if result is not None:
-                return result
+        """Runs on the Domoticz thread. Retried once only while the server is
+        known to be online, so an unreachable server does not block twice."""
+        result = self.lms_query_raw(playerid, cmd_array)
+        if result is None and self.server_was_online:
             time.sleep(0.2)
-        return None
+            result = self.lms_query_raw(playerid, cmd_array)
+        return result
 
     # ------------------------------------------------------------------
     # DISPLAY TEXT
@@ -556,230 +641,55 @@ class LMSPlugin:
         self.log(f"Display text sent to {self.player_name(playerid)}: '{line1}' / '{line2}' ({d}s)")
 
     def find_player_devices(self, mac):
-        main = vol = text = actions = shuffle = repeat = playlistsel = favorites = None
-
-        # Eerst op Description (ideaal)
-        for uid, dev in Devices.items():
-            if dev.Description != mac:
-                continue
-            if dev.Name.endswith("Volume"):
-                vol = uid
-            elif dev.Name.endswith("Track"):
-                text = uid
-            elif dev.Name.endswith("Actions"):
-                actions = uid
-            elif dev.Name.endswith("Shuffle"):
-                shuffle = uid
-            elif dev.Name.endswith("Repeat"):
-                repeat = uid
-            elif dev.Name.endswith("Playlists"):
-                playlistsel = uid
-            elif dev.Name.endswith("Favorites"):
-                favorites = uid
-            else:
-                main = uid
-
-        if main:
-            return (main, vol, text, actions, shuffle, repeat, playlistsel, favorites)
-        return None
+        """Units of one player as a dict kind -> Unit (None when missing)."""
+        units = dict.fromkeys(KIND_NAMES)
+        for unit, (unit_mac, kind) in sorted(self.unit_map.items()):
+            if unit_mac == mac and units[kind] is None and unit in Devices:
+                units[kind] = unit
+        return units
 
     def ensure_player_devices(self, name, mac):
-        """Check welke devices er bestaan en maak ontbrekende aan"""
-        devices = self.find_player_devices(mac)
+        """Create the devices this player is missing."""
+        units = self.find_player_devices(mac)
+        if all(units.values()):
+            return units
 
-        if not devices:
-            devices = (None, None, None, None, None, None, None, None)
+        used_units = set(Devices.keys()) | set(self.unit_map.keys())
+        created = False
+        for kind, suffix, type_name, switchtype, options in DEVICE_KINDS:
+            if units[kind] is not None:
+                continue
+            unit = next((i for i in range(1, 256) if i not in used_units), None)
+            if unit is None:
+                self.error(f"No free Domoticz units available (1..255). Cannot create device "
+                           f"'{name} {suffix}' for player '{name}' ({mac}).")
+                break
+            kwargs = dict(Name=f"{name} {suffix}", Unit=unit, TypeName=type_name,
+                          Description=mac, Used=1)
+            if type_name != "Text":
+                # Domoticz shows no custom icon on a Text device
+                kwargs["Image"] = self.imageID
+            if switchtype is not None:
+                kwargs["Switchtype"] = switchtype
+            if options is not None:
+                kwargs["Options"] = dict(options)
+            Domoticz.Device(**kwargs).Create()
+            used_units.add(unit)
+            self.unit_map[unit] = (mac, kind)
+            units[kind] = unit
+            created = True
+            self.log(f"{suffix} device created for {name}")
 
-        main, vol, text, actions, shuffle, repeat, plsel, favsel = devices
-
-        used_units = set(Devices.keys())
-        for u in devices:
-            if u is not None:
-                used_units.add(u)
-
-        # StopIteration-safe allocator
-        def next_free():
-            for i in range(1, 256):
-                if i not in used_units:
-                    used_units.add(i)
-                    return i
-            return None
-
-        def require_unit(purpose: str):
-            u = next_free()
-            if u is None:
-                self.error(f"No free Domoticz units available (1..255). Cannot create device '{purpose}' for player '{name}' ({mac}).")
-            return u
-
-        # Main selector
-        if main is None:
-            opts_main = {
-                "LevelNames": "Off|Pause|Play|Stop",
-                "LevelActions": "|||",
-                "SelectorStyle": "0",
-            }
-            main_unit = require_unit(f"{name} Control")
-            if main_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Control",
-                Unit=main_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_main,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            main = main_unit
-            self.log(f"Main device created for {name}")
-
-        # Volume
-        if vol is None:
-            vol_unit = require_unit(f"{name} Volume")
-            if vol_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Volume",
-                Unit=vol_unit,
-                TypeName="Dimmer",
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            vol = vol_unit
-            self.log(f"Volume device created for {name}")
-
-        # Track
-        if text is None:
-            text_unit = require_unit(f"{name} Track")
-            if text_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Track",
-                Unit=text_unit,
-                TypeName="Text",
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            text = text_unit
-            self.log(f"Track device created for {name}")
-
-        # Actions
-        if actions is None:
-            opts_act = {
-                "LevelNames": "None|SendText|Sync to this|Unsync",
-                "LevelActions": "|||",
-                "SelectorStyle": "0",
-            }
-            act_unit = require_unit(f"{name} Actions")
-            if act_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Actions",
-                Unit=act_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_act,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            actions = act_unit
-            self.log(f"Actions device created for {name}")
-
-        # Shuffle
-        if shuffle is None:
-            opts_shuffle = {"LevelNames": "Off|Songs|Albums", "LevelActions": "||", "SelectorStyle": "0"}
-            sh_unit = require_unit(f"{name} Shuffle")
-            if sh_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Shuffle",
-                Unit=sh_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_shuffle,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            shuffle = sh_unit
-            self.log(f"Shuffle device created for {name}")
-
-        # Repeat
-        if repeat is None:
-            opts_repeat = {"LevelNames": "Off|Playlist|Track", "LevelActions": "||", "SelectorStyle": "0"}
-            rep_unit = require_unit(f"{name} Repeat")
-            if rep_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Repeat",
-                Unit=rep_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_repeat,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            repeat = rep_unit
-            self.log(f"Repeat device created for {name}")
-
-        # Playlists
-        if plsel is None:
-            opts_pl = {"LevelNames": "Select|Loading...", "LevelActions": "", "SelectorStyle": "1"}
-            pl_unit = require_unit(f"{name} Playlists")
-            if pl_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Playlists",
-                Unit=pl_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_pl,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            plsel = pl_unit
-            self.log(f"Playlists device created for {name}")
-
-        # Favorites
-        if favsel is None:
-            opts_fav = {"LevelNames": "Select|Loading...", "LevelActions": "", "SelectorStyle": "1"}
-            fav_unit = require_unit(f"{name} Favorites")
-            if fav_unit is None:
-                return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
-
-            Domoticz.Device(
-                Name=f"{name} Favorites",
-                Unit=fav_unit,
-                TypeName="Selector Switch",
-                Switchtype=18,
-                Options=opts_fav,
-                Image=self.imageID,
-                Description=mac,
-                Used=1,
-            ).Create()
-            favsel = fav_unit
-            self.log(f"Favorites device created for {name}")
-
-        return (main, vol, text, actions, shuffle, repeat, plsel, favsel)
+        if created:
+            self._save_unit_map()
+        return units
 
     # ------------------------------------------------------------------
-    # PLAYER-SPECIFIC PLAYLISTS
+    # PLAYLISTS (global on LMS)
     # ------------------------------------------------------------------
-    def get_player_playlists(self, mac):
-        result = self.send_playercmd(mac, ["playlists", 0, self.max_playlists])
+    def get_player_playlists(self):
+        """Saved playlists of the server (the same for every player)."""
+        result = self.lms_query_raw("", ["playlists", 0, self.max_playlists])
         if result is None:
             return None  # query failed - caller keeps the previous list
 
@@ -792,20 +702,22 @@ class LMSPlugin:
                 playlists.append({"id": plid, "name": name})
         return playlists
 
-    def get_cached_playlists(self, mac):
+    def get_cached_playlists(self):
+        """Worker thread only: refreshes the list when it is older than
+        ListRefreshInterval. A failed query is not cached."""
         now = time.time()
-        entry = self.playlist_cache.get(mac)
-        if entry and now - entry["ts"] < self.listPollInterval:
+        entry = self.playlist_cache
+        if entry["ts"] and now - entry["ts"] < self.listPollInterval:
             return entry["data"]
 
-        playlists = self.get_player_playlists(mac)
+        playlists = self.get_player_playlists()
         if playlists is None:
-            # Don't cache a failure: keep the old list and retry next poll.
-            return entry["data"] if entry else []
-        self.playlist_cache[mac] = {"ts": now, "data": playlists}
+            return entry["data"]
+        self.playlist_cache = {"ts": now, "data": playlists}
         return playlists
 
     def get_cached_favorites(self):
+        """Worker thread only, see get_cached_playlists."""
         now = time.time()
         entry = self.favorites_cache
         if entry["ts"] and now - entry["ts"] < self.listPollInterval:
@@ -852,14 +764,8 @@ class LMSPlugin:
                 dev_pl.Update(nValue=0, sValue="0")
 
     def play_playlist_for_player(self, mac, Level):
-        if Level == 0:
-            self.log("Playlist selection reset to 'Select'.")
-            return
-
-        if Level < 10:
-            return
-
-        playlists = self.get_cached_playlists(mac)
+        # The Domoticz thread only reads the list the last poll fetched
+        playlists = self.playlist_cache["data"]
         idx = int(Level // 10) - 1
         if idx < 0 or idx >= len(playlists):
             self.error("Invalid playlist index.")
@@ -869,13 +775,14 @@ class LMSPlugin:
         playlist_name = pl["name"]
         playlist_id = pl["id"]
 
-        self.send_playercmd(mac, ["playlistcontrol", "cmd:load", f"playlist_id:{playlist_id}"])
+        if self.send_playercmd(mac, ["playlistcontrol", "cmd:load", f"playlist_id:{playlist_id}"]) is None:
+            self.error(f"Failed to load playlist '{playlist_name}' on {self.player_name(mac)}.")
+            return
         self.log(f"Loaded playlist '{playlist_name}' (ID {playlist_id}) on {self.player_name(mac)}")
-        self.nextPoll = time.time() + 1
 
     # ------------------------------------------------------------------
     # FAVORITES
-    # LMS favorites zijn globaal
+    # LMS favorites are global
     # ------------------------------------------------------------------
     def get_player_favorites(self):
         result = self.lms_query_raw("", ["favorites", "items", 0, 50])
@@ -931,6 +838,10 @@ class LMSPlugin:
         server = bundle.get("server")
         if not server:
             self.any_active = False
+            # Only after the offline grace (server_was_online False), so a
+            # short network hiccup does not mark everything red.
+            if self.server_was_online is False:
+                self._mark_players_timed_out(set())
             return
 
         self.players = bundle.get("players", [])
@@ -963,6 +874,14 @@ class LMSPlugin:
             if mac:
                 self.ensure_player_devices(name, mac)
 
+        # Players that are gone or no longer connected to LMS (e.g. unplugged)
+        online = {
+            p.get("playerid") for p in self.players
+            if p.get("playerid") and str(p.get("connected", 1)) == "1"
+        }
+        self._mark_players_timed_out(online)
+        bundle["online"] = online
+
         any_active = False
 
         # Update all players. One player with unexpected data must not stop
@@ -986,22 +905,33 @@ class LMSPlugin:
             self.log(f" Max playlists/player : {self.max_playlists}")
             self.initialized = True
 
+    def _set_timed_out(self, unit, timed_out):
+        """Show a device as unreachable (red) in Domoticz, or clear that."""
+        if unit not in Devices:
+            return
+        dev = Devices[unit]
+        if dev.TimedOut != timed_out:
+            dev.Update(nValue=dev.nValue, sValue=dev.sValue, TimedOut=timed_out)
+
+    def _mark_players_timed_out(self, online_macs):
+        """Mark the devices of every player that is not in online_macs as
+        timed out; they are cleared again by the next good status."""
+        newly_offline = set()
+        for unit, (mac, _kind) in self.unit_map.items():
+            if mac in online_macs or unit not in Devices or Devices[unit].TimedOut:
+                continue
+            self._set_timed_out(unit, 1)
+            newly_offline.add(mac)
+        for mac in sorted(newly_offline):
+            self.log(f"{self.player_name(mac)} | not reachable, devices marked as timed out")
+
     def _update_player(self, mac, bundle, clean_msg):
         """Updates the devices of one player. Returns True when it is playing
         or paused (used to pick the polling interval)."""
-        devices = self.find_player_devices(mac)
-        if not devices:
-            return False
-
-        main, vol, text, actions, shuffle, repeat, plsel, favsel = devices
-
-        # Keep the Unit -> kind mapping fresh for onCommand.
-        for kind_name, unit_id in (
-            ("main", main), ("volume", vol), ("track", text), ("actions", actions),
-            ("shuffle", shuffle), ("repeat", repeat), ("playlists", plsel), ("favorites", favsel),
-        ):
-            if unit_id is not None:
-                self.unit_kind[unit_id] = kind_name
+        units = self.find_player_devices(mac)
+        main, vol, text, shuffle, repeat, plsel, favsel = (
+            units[k] for k in ("main", "volume", "track", "shuffle", "repeat", "playlists", "favorites")
+        )
 
         st = bundle.get("status", {}).get(mac)
         if st is None:
@@ -1009,6 +939,11 @@ class LMSPlugin:
             # instead of switching the player off.
             self.debug_log(f"No status for {self.player_name(mac)} this cycle, devices left unchanged")
             return False
+
+        if mac in bundle.get("online", ()):
+            for unit in units.values():
+                if unit is not None:
+                    self._set_timed_out(unit, 0)
 
         try:
             power = int(st.get("power", 0))
@@ -1054,9 +989,6 @@ class LMSPlugin:
             if dev_vol.sValue != new_sval:
                 self.debug_log(f"{self.player_name(mac)} | Volume changed to {new_sval}%")
                 dev_vol.Update(nValue=2 if new_vol > 0 else 0, sValue=new_sval)
-
-        # Player-specific playlists
-        player_pl = bundle.get("playlists", {}).get(mac, []) if plsel else None
 
         # Track Text
         if text in Devices:
@@ -1151,11 +1083,16 @@ class LMSPlugin:
             playlist_name = st.get("playlist_name", "")
             playlist_is_active = (playlist_tracks > 1 and playlist_name not in ("", None) and remote == 0)
             self.update_player_playlist_selector(
-                plsel, player_pl, active_playlist_name=playlist_name if playlist_is_active else None
+                plsel, bundle.get("playlists", self.playlist_cache["data"]),
+                active_playlist_name=playlist_name if playlist_is_active else None
             )
 
         if favsel:
-            self.update_favorites_selector(favsel, bundle.get("favorites", []))
+            self.update_favorites_selector(favsel, bundle.get("favorites", self.favorites_cache["data"]))
+            # The favorites selector is a launcher: back to "Select" once
+            # the player stops or is switched off (like the playlist selector).
+            if favsel in Devices and not active and Devices[favsel].sValue != "0":
+                Devices[favsel].Update(nValue=0, sValue="0")
 
         return active
 
@@ -1166,45 +1103,34 @@ class LMSPlugin:
         if Unit not in Devices:
             return
 
+        entry = self.unit_map.get(Unit)
+        if entry is None:
+            self.error(f"Device {Unit} ('{Devices[Unit].Name}') does not belong to a player, command ignored.")
+            return
+        mac, kind = entry
+        dev = Devices[Unit]
         self.nextPoll = time.time() + 1
 
-        dev = Devices[Unit]
-        devname = dev.Name
-        mac = dev.Description
-
-        if not mac:
-            self.error(f"No MAC address for device {Unit} ('{devname}'), command ignored.")
-            return
-
-        # Route on the Unit -> kind mapping built in _update_player(). Note:
-        # find_player_devices() still classifies devices by their name suffix,
-        # so renaming a device in the UI can still confuse the mapping.
-        kind = self.unit_kind.get(Unit)
-        if kind is None:
-            kind = self.kind_from_name_fallback(devname)
-
-        self.debug_log(f"onCommand: Unit={Unit}, Name={devname}, Command={Command}, Level={Level}, mac={mac}, kind={kind}")
+        self.debug_log(f"onCommand: Unit={Unit}, Name={dev.Name}, Command={Command}, Level={Level}, mac={mac}, kind={kind}")
 
         if kind == "favorites" and Command == "Set Level":
             if Level == 0:
                 dev.Update(nValue=0, sValue="0")
                 return
 
-            favorites = self.get_cached_favorites()
-            svalue = str(Level)
-            idx = (int(svalue) // 10) - 1
-
+            # The Domoticz thread only reads the list the last poll fetched
+            favorites = self.favorites_cache["data"]
+            idx = int(Level // 10) - 1
             if 0 <= idx < len(favorites):
                 fav = favorites[idx]
-                fav_id = fav["id"]
-                result = self.send_playercmd(mac, ["favorites", "playlist", "play", f"item_id:{fav_id}"])
+                result = self.send_playercmd(mac, ["favorites", "playlist", "play", f"item_id:{fav['id']}"])
                 if result is not None:
                     self.log(f"Playing Favorite: {fav['name']}")
-                    dev.Update(nValue=1, sValue=svalue, Options=dev.Options)
+                    dev.Update(nValue=1, sValue=str(Level))
                 else:
                     self.error(f"Failed to play Favorite '{fav['name']}' on {self.player_name(mac)}.")
-
-            self.nextPoll = time.time() + 1
+            else:
+                self.error("Invalid favorite index.")
             return
 
         if kind == "playlists" and Command == "Set Level":
@@ -1218,43 +1144,8 @@ class LMSPlugin:
             self.handle_actions(dev, mac, Level)
             return
 
-        if kind == "shuffle":
-            if Command == "Set Level":
-                mode = int(Level // 10)
-            elif Command == "Off":
-                mode = 0
-                Level = 0
-            else:
-                return
-
-            result = self.send_playercmd(mac, ["playlist", "shuffle", str(mode)])
-            mode_name = {0: "Off", 1: "Songs", 2: "Albums"}.get(mode, f"Unknown ({mode})")
-            if result is not None:
-                nval = 1 if mode > 0 else 0
-                dev.Update(nValue=nval, sValue=str(Level))
-                self.log_player(dev, f"Shuffle {mode_name}")
-            else:
-                self.error(f"Failed to set Shuffle {mode_name} on {self.player_name(mac)}.")
-            return
-
-        if kind == "repeat":
-            if Command == "Set Level":
-                cmd_map = {0: 0, 10: 2, 20: 1}
-                mode = cmd_map.get(Level, 0)
-            elif Command == "Off":
-                mode = 0
-                Level = 0
-            else:
-                return
-
-            result = self.send_playercmd(mac, ["playlist", "repeat", str(mode)])
-            mode_name = {0: "Off", 1: "Track", 2: "Playlist"}.get(mode, f"Unknown ({mode})")
-            if result is not None:
-                nval = 1 if mode > 0 else 0
-                dev.Update(nValue=nval, sValue=str(Level))
-                self.log_player(dev, f"Repeat set to {mode_name}")
-            else:
-                self.error(f"Failed to set Repeat {mode_name} on {self.player_name(mac)}.")
+        if kind in ("shuffle", "repeat"):
+            self.handle_playlist_mode(dev, mac, kind, Command, Level)
             return
 
         if Command in ["On", "Off"] and kind == "main":
@@ -1272,11 +1163,27 @@ class LMSPlugin:
     # ------------------------------------------------------------------
     # Command helpers
     # ------------------------------------------------------------------
+    def handle_playlist_mode(self, dev, mac, kind, Command, Level):
+        """Shuffle (Off/Songs/Albums) and Repeat (Off/Playlist/Track) selectors."""
+        level_to_mode, mode_names = SHUFFLE_MODES if kind == "shuffle" else REPEAT_MODES
+        if Command == "Off":
+            Level = 0
+        elif Command != "Set Level":
+            return
+        mode = level_to_mode.get(Level, 0)
+        mode_name = mode_names.get(mode, f"Unknown ({mode})")
+
+        if self.send_playercmd(mac, ["playlist", kind, str(mode)]) is not None:
+            dev.Update(nValue=1 if mode > 0 else 0, sValue=str(Level))
+            self.log_player(mac, f"{kind.capitalize()} {mode_name}")
+        else:
+            self.error(f"Failed to set {kind.capitalize()} {mode_name} on {self.player_name(mac)}.")
+
     def handle_volume(self, dev, mac, Level):
         result = self.send_playercmd(mac, ["mixer", "volume", str(Level)])
         if result is not None:
             dev.Update(nValue=2 if Level > 0 else 0, sValue=str(Level))
-            self.log_player(dev, f"Volume {Level}%")
+            self.log_player(mac, f"Volume {Level}%")
         else:
             self.error(f"Failed to set Volume {Level}% on {self.player_name(mac)}.")
 
@@ -1290,19 +1197,16 @@ class LMSPlugin:
             return
 
         if Level == 20:
-            self.log(f"Syncing all players to {self.player_name(mac)}")
-            server = self.get_serverstatus()
-            if not server:
-                self.log("Server status not available, sync cancelled.")
-                dev.Update(nValue=0, sValue="0")
-                return
-
-            players = server.get("players_loop", []) or []
-            for p in players:
-                pid = p.get("playerid")
-                if pid and pid != mac:
-                    self.send_playercmd(pid, ["sync", mac])
-                    time.sleep(0.1)
+            # Players from the last poll: no extra serverstatus query here
+            others = [p.get("playerid") for p in self.players if p.get("playerid") not in (None, "", mac)]
+            if not others:
+                self.log("No other players found, nothing to sync.")
+            else:
+                self.log(f"Syncing all players to {self.player_name(mac)}")
+            for pid in others:
+                if self.send_playercmd(pid, ["sync", mac]) is None:
+                    self.error(f"Failed to sync {self.player_name(pid)} to {self.player_name(mac)}.")
+                    break
 
             dev.Update(nValue=0, sValue="0")
             return
@@ -1320,32 +1224,27 @@ class LMSPlugin:
             result = self.send_playercmd(mac, ["power", "1"])
             if result is not None:
                 dev.Update(nValue=1, sValue=dev.sValue)
-                self.log_player(dev, "Power On")
+                self.log_player(mac, "Power On")
             else:
                 self.error(f"Failed to power On {self.player_name(mac)}.")
         elif Command == "Off":
             result = self.send_playercmd(mac, ["power", "0"])
             if result is not None:
                 dev.Update(nValue=0, sValue="0")
-                self.log_player(dev, "Power Off")
+                self.log_player(mac, "Power Off")
             else:
                 self.error(f"Failed to power Off {self.player_name(mac)}.")
 
     def handle_main_playback(self, dev, mac, Level):
         if Level == 0:
-            result = self.send_playercmd(mac, ["power", "0"])
-            if result is not None:
-                dev.Update(nValue=0, sValue="0")
-                self.log_player(dev, "Power Off")
-            else:
-                self.error(f"Failed to power Off {self.player_name(mac)}.")
+            self.handle_power(dev, mac, "Off")
             return
 
         if Level == 10:
             result = self.send_playercmd(mac, ["pause", "1"])
             if result is not None:
                 dev.Update(nValue=1, sValue="10")
-                self.log_player(dev, "Pause")
+                self.log_player(mac, "Pause")
             else:
                 self.error(f"Failed to Pause {self.player_name(mac)}.")
             return
@@ -1354,7 +1253,7 @@ class LMSPlugin:
             result = self.send_playercmd(mac, ["play"])
             if result is not None:
                 dev.Update(nValue=1, sValue="20")
-                self.log_player(dev, "Play")
+                self.log_player(mac, "Play")
             else:
                 self.error(f"Failed to Play {self.player_name(mac)}.")
             return
@@ -1363,13 +1262,12 @@ class LMSPlugin:
             result = self.send_playercmd(mac, ["stop"])
             if result is not None:
                 dev.Update(nValue=1, sValue="30")
-                self.log_player(dev, "Stop")
+                self.log_player(mac, "Stop")
             else:
                 self.error(f"Failed to Stop {self.player_name(mac)}.")
             return
 
 
-global _plugin
 _plugin = LMSPlugin()
 
 
@@ -1387,3 +1285,7 @@ def onHeartbeat():
 
 def onCommand(Unit, Command, Level, Hue):
     _plugin.onCommand(Unit, Command, Level, Hue)
+
+
+def onDeviceRemoved(Unit):
+    _plugin.onDeviceRemoved(Unit)
