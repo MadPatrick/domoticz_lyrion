@@ -85,3 +85,12 @@ git clone https://github.com/MadPatrick/domoticz_lyrion.git lyrion
 sudo systemctl restart domoticz
 
 ```
+
+## 🧪 Tests
+
+The tests use a fake Domoticz module and a fake LMS, so they run without either:
+
+```bash
+python3 -m pip install pytest
+python3 -m pytest -q tests
+```
