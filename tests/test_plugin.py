@@ -383,6 +383,37 @@ class LyrionPluginTests(unittest.TestCase):
             self.assertEqual({}, self.plugin.send_playercmd(MAC, ["play"]))
         self.assertEqual(2, len(calls))
 
+    def test_status_query_asks_only_for_the_artist_tag(self):
+        self.plugin.onStart()
+        self.poll()
+
+        status_queries = {tuple(c[1]) for c in self.lms.sent if c[1][0] == "status"}
+        self.assertEqual({("status", "-", 1, "tags:a")}, status_queries)
+
+    def test_track_device_gets_no_custom_icon(self):
+        self.plugin.onStart()
+        self.poll()
+
+        self.assertEqual(0, self.devices[self.unit_of(MAC, "track")].Image)
+        self.assertEqual(5, self.devices[self.unit_of(MAC, "volume")].Image)
+
+    def test_shuffle_and_repeat_off_and_main_level_zero(self):
+        self.plugin.onStart()
+        self.poll()
+        self.lms.sent.clear()
+
+        self.plugin.onCommand(self.unit_of(MAC, "shuffle"), "Off", 0, 0)
+        self.plugin.onCommand(self.unit_of(MAC, "repeat"), "Set Level", 20, 0)
+        self.plugin.onCommand(self.unit_of(MAC, "main"), "Set Level", 0, 0)
+
+        self.assertEqual([
+            (MAC, ["playlist", "shuffle", "0"]),
+            (MAC, ["playlist", "repeat", "1"]),
+            (MAC, ["power", "0"]),
+        ], self.lms.sent)
+        self.assertEqual("20", self.devices[self.unit_of(MAC, "repeat")].sValue)
+        self.assertEqual("0", self.devices[self.unit_of(MAC, "main")].sValue)
+
     def test_track_text_is_escaped(self):
         self.plugin.onStart()
         self.lms.status["playlist_loop"] = [{"title": "<b>x</b> & y", "artist": "A"}]

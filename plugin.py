@@ -125,6 +125,11 @@ DEVICE_KINDS = (
      {"LevelNames": "Select|Loading...", "LevelActions": "", "SelectorStyle": "1"}),
 )
 KIND_NAMES = tuple(kind for kind, *_ in DEVICE_KINDS)
+TEXT_DEVICE_TYPE = (243, 19)  # (Type, SubType) of a Domoticz Text device
+
+# Shuffle/Repeat selector level -> LMS mode, and LMS mode -> name for the log
+SHUFFLE_MODES = ({0: 0, 10: 1, 20: 2}, {0: "Off", 1: "Songs", 2: "Albums"})
+REPEAT_MODES = ({0: 0, 10: 2, 20: 1}, {0: "Off", 1: "Track", 2: "Playlist"})
 
 
 class LMSPlugin:
@@ -350,6 +355,8 @@ class LMSPlugin:
         if not self.imageID:
             return
         for device in Devices.values():
+            if (getattr(device, "Type", None), getattr(device, "SubType", None)) == TEXT_DEVICE_TYPE:
+                continue  # Text devices show no custom icon
             if device.Image != self.imageID:
                 device.Update(nValue=device.nValue, sValue=device.sValue, Image=self.imageID)
 
@@ -597,7 +604,9 @@ class LMSPlugin:
         return self.lms_query_raw("", ["serverstatus", 0, 999])
 
     def get_status(self, playerid):
-        return self.lms_query_raw(playerid, ["status", "-", 1, "tags:adclmntyK"])
+        # Only the artist tag is used; title, current_title and remoteMeta
+        # are always part of the answer.
+        return self.lms_query_raw(playerid, ["status", "-", 1, "tags:a"])
 
     def send_playercmd(self, playerid, cmd_array):
         """Runs on the Domoticz thread. Retried once only while the server is
@@ -656,7 +665,10 @@ class LMSPlugin:
                            f"'{name} {suffix}' for player '{name}' ({mac}).")
                 break
             kwargs = dict(Name=f"{name} {suffix}", Unit=unit, TypeName=type_name,
-                          Image=self.imageID, Description=mac, Used=1)
+                          Description=mac, Used=1)
+            if type_name != "Text":
+                # Domoticz shows no custom icon on a Text device
+                kwargs["Image"] = self.imageID
             if switchtype is not None:
                 kwargs["Switchtype"] = switchtype
             if options is not None:
@@ -1132,43 +1144,8 @@ class LMSPlugin:
             self.handle_actions(dev, mac, Level)
             return
 
-        if kind == "shuffle":
-            if Command == "Set Level":
-                mode = int(Level // 10)
-            elif Command == "Off":
-                mode = 0
-                Level = 0
-            else:
-                return
-
-            result = self.send_playercmd(mac, ["playlist", "shuffle", str(mode)])
-            mode_name = {0: "Off", 1: "Songs", 2: "Albums"}.get(mode, f"Unknown ({mode})")
-            if result is not None:
-                nval = 1 if mode > 0 else 0
-                dev.Update(nValue=nval, sValue=str(Level))
-                self.log_player(mac, f"Shuffle {mode_name}")
-            else:
-                self.error(f"Failed to set Shuffle {mode_name} on {self.player_name(mac)}.")
-            return
-
-        if kind == "repeat":
-            if Command == "Set Level":
-                cmd_map = {0: 0, 10: 2, 20: 1}
-                mode = cmd_map.get(Level, 0)
-            elif Command == "Off":
-                mode = 0
-                Level = 0
-            else:
-                return
-
-            result = self.send_playercmd(mac, ["playlist", "repeat", str(mode)])
-            mode_name = {0: "Off", 1: "Track", 2: "Playlist"}.get(mode, f"Unknown ({mode})")
-            if result is not None:
-                nval = 1 if mode > 0 else 0
-                dev.Update(nValue=nval, sValue=str(Level))
-                self.log_player(mac, f"Repeat set to {mode_name}")
-            else:
-                self.error(f"Failed to set Repeat {mode_name} on {self.player_name(mac)}.")
+        if kind in ("shuffle", "repeat"):
+            self.handle_playlist_mode(dev, mac, kind, Command, Level)
             return
 
         if Command in ["On", "Off"] and kind == "main":
@@ -1186,6 +1163,22 @@ class LMSPlugin:
     # ------------------------------------------------------------------
     # Command helpers
     # ------------------------------------------------------------------
+    def handle_playlist_mode(self, dev, mac, kind, Command, Level):
+        """Shuffle (Off/Songs/Albums) and Repeat (Off/Playlist/Track) selectors."""
+        level_to_mode, mode_names = SHUFFLE_MODES if kind == "shuffle" else REPEAT_MODES
+        if Command == "Off":
+            Level = 0
+        elif Command != "Set Level":
+            return
+        mode = level_to_mode.get(Level, 0)
+        mode_name = mode_names.get(mode, f"Unknown ({mode})")
+
+        if self.send_playercmd(mac, ["playlist", kind, str(mode)]) is not None:
+            dev.Update(nValue=1 if mode > 0 else 0, sValue=str(Level))
+            self.log_player(mac, f"{kind.capitalize()} {mode_name}")
+        else:
+            self.error(f"Failed to set {kind.capitalize()} {mode_name} on {self.player_name(mac)}.")
+
     def handle_volume(self, dev, mac, Level):
         result = self.send_playercmd(mac, ["mixer", "volume", str(Level)])
         if result is not None:
@@ -1244,12 +1237,7 @@ class LMSPlugin:
 
     def handle_main_playback(self, dev, mac, Level):
         if Level == 0:
-            result = self.send_playercmd(mac, ["power", "0"])
-            if result is not None:
-                dev.Update(nValue=0, sValue="0")
-                self.log_player(mac, "Power Off")
-            else:
-                self.error(f"Failed to power Off {self.player_name(mac)}.")
+            self.handle_power(dev, mac, "Off")
             return
 
         if Level == 10:
