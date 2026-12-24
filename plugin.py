@@ -1,14 +1,14 @@
 """
-<plugin key="LyrionMusicServer" name="Lyrion Music Server" author="MadPatrick" version="2.4.0" wikilink="https://lyrion.org" externallink="https://github.com/MadPatrick/domoticz_lyrion">
+<plugin key="LyrionMusicServer" name="Lyrion Music Server" author="MadPatrick" version="2.4.1" wikilink="https://lyrion.org" externallink="https://github.com/MadPatrick/domoticz_lyrion">
     <description>
         <h2>Lyrion Music Server</h2>
-        <p><strong>Version:</strong> 2.4.0</p>
+        <p><strong>Version:</strong> 2.4.1</p>
         <p>Automatically detects Lyrion Music Server players and creates a complete set of Domoticz controls for each player.</p>
         <h3>Features</h3>
         <ul>
-            <li>Power, play, pause, stop and volume controls.</li>
+            <li>Power, play, pause, stop and volume controls (the volume switch mutes).</li>
             <li>Current station, artist and track information.</li>
-            <li>Per-player playlists and global favorites selectors.</li>
+            <li>Playlist and favorites selectors per player (the lists themselves are global on LMS).</li>
             <li>Sync, unsync, shuffle and repeat controls.</li>
             <li>Sends configurable text to compatible player displays.</li>
         </ul>
@@ -95,6 +95,9 @@ DEFAULT_MAX_PLAYLISTS = 5
 
 # (connect, read) timeout: an unreachable server fails fast, a slow one still gets time to answer
 REQUEST_TIMEOUT = (3, 10)
+# Poll interval while the server is offline, so recovery is noticed quickly
+# even when the inactive interval is long
+OFFLINE_RETRY_POLL = 60          # seconds
 # onStop waits this long for an in-flight poll (just above the read timeout)
 WORKER_JOIN_TIMEOUT = 12
 
@@ -153,7 +156,6 @@ class LMSPlugin:
         self.max_playlists = DEFAULT_MAX_PLAYLISTS
 
         self.imageID = 0
-        self.debug = False
 
         # Display text settings
         self.displayText = ""           # MessageText: line2
@@ -198,6 +200,16 @@ class LMSPlugin:
         self._result_queue = queue.Queue()
         self._worker = None
         self._stopping = threading.Event()
+        # Log lines written by the worker thread; logged on the main thread
+        # (onHeartbeat/onStop), so the worker never calls into Domoticz.
+        self._log_queue = queue.Queue()
+        # Per thread: whether the last failed LMS query was a connection
+        # error (worth a retry) rather than e.g. a read timeout.
+        self._tls = threading.local()
+        # Unit -> list shown in that playlist/favorites selector, so a
+        # selected level maps to the item the user saw even if the cache
+        # was refreshed in between.
+        self._shown_lists = {}
 
     # ------------------------------------------------------------------
     # Helpers
@@ -221,14 +233,29 @@ class LMSPlugin:
         truthy = {"true", "1", "yes", "on"} | {v.lower() for v in extra_truthy}
         return str(raw).strip().lower() in truthy
 
+    def _emit(self, level, msg):
+        if self._worker is not None and threading.current_thread() is self._worker:
+            self._log_queue.put((level, msg))
+            return
+        {"log": Domoticz.Log, "debug": Domoticz.Debug, "error": Domoticz.Error}[level](msg)
+
+    def _flush_worker_log(self):
+        """Main thread: write the log lines the worker queued."""
+        while True:
+            try:
+                level, msg = self._log_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._emit(level, msg)
+
     def log(self, msg):
-        Domoticz.Log(msg)
+        self._emit("log", msg)
 
     def debug_log(self, msg):
-        Domoticz.Debug(str(msg))
+        self._emit("debug", str(msg))
 
     def error(self, msg):
-        Domoticz.Error(msg)
+        self._emit("error", msg)
 
     def player_name(self, mac):
         return self.player_names.get(mac, mac or "Unknown")
@@ -405,12 +432,9 @@ class LMSPlugin:
             self.max_playlists = DEFAULT_MAX_PLAYLISTS
 
         # Debug logging (EnableDebug)
-        self.debug = self._read_migrated_boolean_parameter("EnableDebug", "Mode3", False)
-        if self.debug:
+        if self._read_migrated_boolean_parameter("EnableDebug", "Mode3", False):
             Domoticz.Debugging(1)
             self.log("Debug logging enabled")
-        else:
-            Domoticz.Debugging(0)
 
         # Display text (MessageText)
         self.displayText = str(self._read_migrated_parameter("MessageText", "Mode4", ""))
@@ -446,6 +470,7 @@ class LMSPlugin:
             worker.join(timeout=WORKER_JOIN_TIMEOUT)
             if worker.is_alive():
                 self.error("Polling thread did not stop in time.")
+        self._flush_worker_log()
         for session in (self.http, self.http_worker):
             try:
                 session.close()
@@ -460,6 +485,7 @@ class LMSPlugin:
     def onHeartbeat(self):
         # Process any fetch cycle(s) the background worker finished since the
         # last tick - main/callback thread, safe here to touch Devices[...].
+        self._flush_worker_log()
         was_active = self.any_active
         processed = False
         while True:
@@ -489,6 +515,10 @@ class LMSPlugin:
         # acceptable trade-off for not blocking here to get a fresh value.
         active = self.any_active
         interval = self.pollInterval if active else self.offlinePollInterval
+        if self.server_was_online is False:
+            # Server offline: check again soon instead of after the
+            # (possibly 60 minute) inactive interval
+            interval = min(interval, OFFLINE_RETRY_POLL)
 
         self.debug_log(f"Heartbeat done, active={active}, next poll in {interval}s")
         self.nextPoll = now + interval
@@ -556,6 +586,7 @@ class LMSPlugin:
         data = {"id": 1, "method": "slim.request", "params": [player, cmd_array]}
         # The polling worker uses its own session (requests.Session is not thread-safe)
         session = self.http_worker if threading.current_thread() is self._worker else self.http
+        self._tls.connect_failed = False
         try:
             r = session.post(self.url, json=data, auth=self.auth, timeout=REQUEST_TIMEOUT)
             r.raise_for_status()
@@ -585,7 +616,9 @@ class LMSPlugin:
             return result
 
         except requests.exceptions.RequestException as e:
-            # Network/HTTP errors only
+            # Network/HTTP errors only. ConnectionError includes ConnectTimeout;
+            # a ReadTimeout means the server got the request but answered late.
+            self._tls.connect_failed = isinstance(e, requests.exceptions.ConnectionError)
             now = time.time()
             if self.server_was_online is not False:
                 if now - self.last_success > self.offline_grace:
@@ -609,10 +642,12 @@ class LMSPlugin:
         return self.lms_query_raw(playerid, ["status", "-", 1, "tags:a"])
 
     def send_playercmd(self, playerid, cmd_array):
-        """Runs on the Domoticz thread. Retried once only while the server is
-        known to be online, so an unreachable server does not block twice."""
+        """Runs on the Domoticz thread. Retried once, only after a connection
+        error while the server is known to be online (e.g. a dropped
+        keep-alive connection). Not after a read timeout: the server then
+        usually ran the command already, and a playlist would start twice."""
         result = self.lms_query_raw(playerid, cmd_array)
-        if result is None and self.server_was_online:
+        if result is None and self.server_was_online and getattr(self._tls, "connect_failed", False):
             time.sleep(0.2)
             result = self.lms_query_raw(playerid, cmd_array)
         return result
@@ -746,6 +781,7 @@ class LMSPlugin:
             "SelectorStyle": "1",
         }
 
+        self._shown_lists[plsel_unit] = list(playlists or [])
         if dev_pl.Options.get("LevelNames", "") != levelnames:
             dev_pl.Update(nValue=0, sValue=dev_pl.sValue, Options=opts)
             dev_pl = Devices[plsel_unit]
@@ -763,9 +799,9 @@ class LMSPlugin:
             if dev_pl.sValue != "0":
                 dev_pl.Update(nValue=0, sValue="0")
 
-    def play_playlist_for_player(self, mac, Level):
-        # The Domoticz thread only reads the list the last poll fetched
-        playlists = self.playlist_cache["data"]
+    def play_playlist_for_player(self, mac, Level, unit=None):
+        # The list shown in this selector; the Domoticz thread never fetches
+        playlists = self._shown_lists.get(unit, self.playlist_cache["data"])
         idx = int(Level // 10) - 1
         if idx < 0 or idx >= len(playlists):
             self.error("Invalid playlist index.")
@@ -817,6 +853,8 @@ class LMSPlugin:
                     break
                 parts.append(short_name)
             levelnames = "|".join(parts)
+        # Only the favorites that fit in the selector are shown
+        self._shown_lists[fav_unit] = list(favorites or [])[:max(0, levelnames.count("|"))] if favorites else []
 
         opts = {
             "LevelNames": levelnames,
@@ -902,7 +940,7 @@ class LMSPlugin:
             self.log("Initialization complete:")
             self.log(f" Players              : {len(self.players)}")
             self.log(f" Devices              : {len(Devices)}")
-            self.log(f" Max playlists/player : {self.max_playlists}")
+            self.log(f" Max playlists        : {self.max_playlists}")
             self.initialized = True
 
     def _set_timed_out(self, unit, timed_out):
@@ -1118,8 +1156,8 @@ class LMSPlugin:
                 dev.Update(nValue=0, sValue="0")
                 return
 
-            # The Domoticz thread only reads the list the last poll fetched
-            favorites = self.favorites_cache["data"]
+            # The list shown in this selector; the Domoticz thread never fetches
+            favorites = self._shown_lists.get(Unit, self.favorites_cache["data"])
             idx = int(Level // 10) - 1
             if 0 <= idx < len(favorites):
                 fav = favorites[idx]
@@ -1137,7 +1175,7 @@ class LMSPlugin:
             if Level == 0:
                 dev.Update(nValue=0, sValue="0")
                 return
-            self.play_playlist_for_player(mac, Level)
+            self.play_playlist_for_player(mac, Level, Unit)
             return
 
         if kind == "actions" and Command == "Set Level":
@@ -1154,6 +1192,10 @@ class LMSPlugin:
 
         if kind == "volume" and Command == "Set Level":
             self.handle_volume(dev, mac, Level)
+            return
+
+        if kind == "volume" and Command in ("On", "Off"):
+            self.handle_mute(dev, mac, Command == "Off")
             return
 
         if Command == "Set Level" and kind == "main":
@@ -1186,6 +1228,18 @@ class LMSPlugin:
             self.log_player(mac, f"Volume {Level}%")
         else:
             self.error(f"Failed to set Volume {Level}% on {self.player_name(mac)}.")
+
+    def handle_mute(self, dev, mac, mute):
+        """The switch of the Volume dimmer: Off mutes, On unmutes. The next
+        poll shows the volume again (a muted player is shown as 0)."""
+        label = "Mute" if mute else "Unmute"
+        if self.send_playercmd(mac, ["mixer", "muting", "1" if mute else "0"]) is not None:
+            if mute:
+                dev.Update(nValue=0, sValue="0")
+            self.nextPoll = time.time() + 1
+            self.log_player(mac, label)
+        else:
+            self.error(f"Failed to {label} {self.player_name(mac)}.")
 
     def handle_actions(self, dev, mac, Level):
         if Level == 10:
