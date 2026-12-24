@@ -11,7 +11,7 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 ### 🎛️ **LMS Remote Control**
 - Power On/Off
 - Play / Pause / Stop
-- Volume control (dimmer)
+- Volume control (dimmer); the dimmer's on/off switch mutes and unmutes the player
 - Shuffle (Off / Songs / Albums) and Repeat (Off / Playlist / Track)
 - Sync all players to this player / Unsync
 - Send a configurable text to the player display
@@ -21,7 +21,8 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 - Creates a set of Domoticz devices for each player:
   Control, Volume, Track, Actions, Shuffle, Repeat, Playlists and Favorites
 - You can rename the devices and change their description in Domoticz: the plugin remembers which device belongs to which player (since 2.4.0)
-- When LMS is offline, or a player is unplugged, its devices are shown as timed out (red) until it is back
+- When LMS is offline, or a player is unplugged, its devices are shown as timed out (red) until it is back. While LMS is offline the plugin checks every minute, so the devices recover quickly
+- Don't need some of the devices (e.g. Shuffle for a radio player)? Set them to **not used** in Domoticz instead of deleting them: a deleted device is created again on the next poll
 
 ### 📊 **Player Information**
 - Playback status
@@ -32,6 +33,8 @@ The plugin has been fully rewritten, extended, tested, and is stable on Domoticz
 ### 🎶 **Playlists and Favorites**
 - Start one of the saved LMS playlists from a selector
 - Start one of the (global) LMS favorites from a selector
+- Playlists and favorites are the same for every player (they are stored on LMS); each player's selector starts them on that player
+- Favorites: only the top level is shown (favorites inside a folder are skipped), at most 50, and the selector shows as many as fit in about 150 characters
 
 ### 🧠 **JSON-RPC Communication**
 - Uses the LMS `jsonrpc.js` interface

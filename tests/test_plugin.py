@@ -94,7 +94,7 @@ MAC = "00:04:20:aa:bb:cc"
 OTHER_MAC = "00:04:20:dd:ee:ff"
 
 PARAMETERS = {
-    "Version": "2.4.0", "Address": "127.0.0.1", "Port": "9000", "Username": "", "Password": "",
+    "Version": "2.4.1", "Address": "127.0.0.1", "Port": "9000", "Username": "", "Password": "",
     "ActivePollingInterval": "10", "InactivePollingInterval": "600", "ListRefreshInterval": "10",
     "MaxPlaylists": "5", "MessageText": "Hello", "EnableDebug": "false",
 }
@@ -375,6 +375,8 @@ class LyrionPluginTests(unittest.TestCase):
 
         def flaky(player, cmd):
             calls.append(cmd)
+            # First attempt: dropped connection
+            self.plugin._tls.connect_failed = len(calls) == 1
             return None if len(calls) == 1 else {}
 
         self.plugin.lms_query_raw = flaky
@@ -382,6 +384,75 @@ class LyrionPluginTests(unittest.TestCase):
         with mock.patch.object(plugin.time, "sleep"):
             self.assertEqual({}, self.plugin.send_playercmd(MAC, ["play"]))
         self.assertEqual(2, len(calls))
+
+    def test_command_is_not_retried_after_a_read_timeout(self):
+        plugin_instance = plugin.LMSPlugin()
+        plugin_instance.url = "http://127.0.0.1:9000/jsonrpc.js"
+        plugin_instance.server_was_online = True
+        plugin_instance.last_success = plugin.time.time()
+        plugin_instance.http = mock.Mock()
+        plugin_instance.http.post.side_effect = plugin.requests.exceptions.ReadTimeout("read timed out")
+
+        self.assertIsNone(plugin_instance.send_playercmd(MAC, ["playlistcontrol", "cmd:load", "playlist_id:1"]))
+        self.assertEqual(1, plugin_instance.http.post.call_count)
+
+    def test_command_is_retried_after_a_dropped_connection(self):
+        plugin_instance = plugin.LMSPlugin()
+        plugin_instance.url = "http://127.0.0.1:9000/jsonrpc.js"
+        plugin_instance.server_was_online = True
+        plugin_instance.last_success = plugin.time.time()
+        answer = mock.Mock()
+        answer.json.return_value = {"result": {}}
+        plugin_instance.http = mock.Mock()
+        plugin_instance.http.post.side_effect = [plugin.requests.exceptions.ConnectionError("reset"), answer]
+
+        with mock.patch.object(plugin.time, "sleep"):
+            self.assertEqual({}, plugin_instance.send_playercmd(MAC, ["play"]))
+        self.assertEqual(2, plugin_instance.http.post.call_count)
+
+    def test_volume_switch_mutes_and_unmutes(self):
+        self.plugin.onStart()
+        self.poll()
+        self.lms.sent.clear()
+        volume = self.devices[self.unit_of(MAC, "volume")]
+
+        self.plugin.onCommand(volume.Unit, "Off", 0, 0)
+        self.assertEqual("0", volume.sValue)
+        self.plugin.onCommand(volume.Unit, "On", 0, 0)
+
+        self.assertEqual([(MAC, ["mixer", "muting", "1"]), (MAC, ["mixer", "muting", "0"])], self.lms.commands())
+
+    def test_offline_server_is_polled_again_soon(self):
+        self.plugin.onStart()
+        self.plugin.server_was_online = False
+        self.plugin.any_active = False
+        self.plugin.nextPoll = 0
+        with mock.patch.object(self.plugin, "_triggerFetchEverything"):
+            self.plugin.onHeartbeat()
+        self.assertLessEqual(self.plugin.nextPoll - plugin.time.time(), plugin.OFFLINE_RETRY_POLL + 1)
+
+    def test_worker_thread_logs_through_the_main_thread(self):
+        self.plugin.onStart()
+        fake_domoticz.messages = []
+
+        worker = plugin.threading.Thread(target=self.plugin.log, args=("from worker",))
+        self.plugin._worker = worker
+        worker.start()
+        worker.join()
+        self.assertEqual([], fake_domoticz.messages)
+
+        self.plugin._flush_worker_log()
+        self.assertEqual([("log", "from worker")], fake_domoticz.messages)
+
+    def test_selected_playlist_is_the_one_shown_in_the_selector(self):
+        self.plugin.onStart()
+        self.poll()
+        # The cache is refreshed after the selector was drawn
+        self.plugin.playlist_cache = {"ts": 1, "data": [{"id": 99, "name": "New"}]}
+        self.lms.sent.clear()
+
+        self.plugin.onCommand(self.unit_of(MAC, "playlists"), "Set Level", 20, 0)
+        self.assertEqual([(MAC, ["playlistcontrol", "cmd:load", "playlist_id:12"])], self.lms.sent)
 
     def test_status_query_asks_only_for_the_artist_tag(self):
         self.plugin.onStart()
